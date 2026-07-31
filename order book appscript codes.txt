@@ -1,0 +1,1301 @@
+// ============================================================
+//  CONFIGURATION
+// ============================================================
+const APPROVAL_QUEUE_SHEET = "APPROVAL_QUEUE";
+const BATCH_WAIT_MINUTES   = 2;
+
+
+// ============================================================
+//  MAIL LOG — via ScriptProperties (no sheet permission needed)
+//  Keys: "MAIL_SENT_yyyyMMdd_Entity"  → "true"
+//        "MAIL_FAIL_yyyyMMdd_Entity"  → error string
+// ============================================================
+
+function logMailSent(entity) {
+  const props = PropertiesService.getScriptProperties();
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd");
+  props.setProperty("MAIL_SENT_" + today + "_" + entity, new Date().getTime().toString());
+}
+
+function logMailFailed(entity, errMsg) {
+  const props = PropertiesService.getScriptProperties();
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd");
+  props.setProperty("MAIL_FAIL_" + today + "_" + entity, errMsg);
+}
+
+function alreadySentToday(entity) {
+  const props = PropertiesService.getScriptProperties();
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd");
+  const val = props.getProperty("MAIL_SENT_" + today + "_" + entity);
+  if (!val) return false;
+  // Support both old format ("true") and new format (timestamp number)
+  return val === "true" || !isNaN(parseInt(val));
+}
+
+
+// ============================================================
+//  handleEdit — main trigger
+// ============================================================
+function handleEdit(e) {
+
+  if (!e) return;
+
+  const sheet     = e.source.getActiveSheet();
+  const sheetName = sheet.getName();
+
+  const entities = ["SMW", "OMAT", "Noble"];
+  if (!entities.includes(sheetName)) return;
+
+  const col = e.range.getColumn();
+  if (col === 1 || col > 6) return;
+
+  const startRow = e.range.getRow();
+  const numRows  = e.range.getNumRows();
+  if (startRow < 3) return;
+
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+  } catch (err) {
+    console.error("Lock timeout — User: " + Session.getActiveUser().getEmail());
+    return;
+  }
+
+  try {
+
+    const ss        = SpreadsheetApp.getActiveSpreadsheet();
+    const db        = ss.getSheetByName("ORDER_BOOK_DB");
+    const userEmail = (e.user && e.user.email)
+      ? e.user.email
+      : (Session.getActiveUser().getEmail() || "unknown");
+
+    if (!db) { console.error("ORDER_BOOK_DB sheet not found!"); return; }
+
+    const lastRow = db.getLastRow();
+
+    const dbData = lastRow >= 2
+      ? db.getRange(2, 1, lastRow - 1, 11).getValues()
+      : [];
+
+    const allValues = sheet.getRange(startRow, 1, numRows, 6).getValues();
+    const mailSent     = alreadySentToday(sheetName);
+    const mailSentTime = getMailSentTime(sheetName);
+
+    for (let r = 0; r < numRows; r++) {
+
+      const actualRow = startRow + r;
+      if (actualRow < 3) continue;
+
+      const values   = allValues[r];
+      const date     = values[1];
+      const customer = values[2];
+      const item     = values[3];
+      const rate     = values[4];
+      const qty      = values[5];
+      const srNo     = values[0];
+
+      // ── Block future dates ──────────────────────────────────
+      if (date) {
+        const enteredDate   = (date instanceof Date) ? date : new Date(date);
+        const todayMidnight = new Date();
+        todayMidnight.setHours(0, 0, 0, 0);
+        enteredDate.setHours(0, 0, 0, 0);
+        if (enteredDate > todayMidnight) {
+          sheet.getRange(actualRow, col).setValue(e.oldValue !== undefined ? e.oldValue : "");
+          ss.toast("❌ Future dates are not allowed. Entry reverted.", "Invalid Date", 5);
+          continue;
+        }
+      }
+
+      const isDeleted = !date || !customer || !item || !rate || !qty;
+
+      const normalizedDate = (date instanceof Date) ? date : new Date(date);
+      const dateKey        = date
+        ? Utilities.formatDate(normalizedDate, Session.getScriptTimeZone(), "yyyyMMdd")
+        : "NODATE";
+
+      // ── Use TODAY's date for orderId, not the order date ──
+      const todayKey = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd");
+      const orderId  = sheetName + "-" + actualRow + "-" + todayKey + "-" + userEmail;
+
+      let foundDbIndex = -1;
+
+      if (isDeleted) {
+        const rowPrefix = sheetName + "-" + actualRow + "-";
+        for (let i = 0; i < dbData.length; i++) {
+          if (
+            dbData[i][10] === 'ACTIVE' &&
+            dbData[i][1]  === sheetName &&
+            typeof dbData[i][0] === 'string' &&
+            dbData[i][0].startsWith(rowPrefix)
+          ) {
+            foundDbIndex = i;
+            break;
+          }
+        }
+      } else {
+  // First try exact orderId match (same day entry)
+  for (let i = 0; i < dbData.length; i++) {
+    if (dbData[i][0] === orderId && dbData[i][10] === 'ACTIVE') {
+      foundDbIndex = i;
+      break;
+    }
+  }
+
+  // If not found, search by entity + row (handles old entries with different date in orderId)
+  if (foundDbIndex === -1) {
+    const rowPrefix = sheetName + "-" + actualRow + "-";
+    for (let i = 0; i < dbData.length; i++) {
+      if (
+        dbData[i][10] === 'ACTIVE' &&
+        dbData[i][1]  === sheetName &&
+        typeof dbData[i][0] === 'string' &&
+        dbData[i][0].startsWith(rowPrefix)
+      ) {
+        foundDbIndex = i;
+        break;
+      }
+    }
+  }
+}
+
+      const foundRow = foundDbIndex >= 0 ? foundDbIndex + 2 : -1;
+      const isDbEdit = foundRow > 0;
+
+      // ============================================================
+      //  AFTER MAIL SENT FLOW
+      // ============================================================
+      if (mailSent) {
+
+        if (isDeleted) {
+          if (isDbEdit) {
+            const fullRowValues = dbData[foundDbIndex];
+            const realOrderId   = fullRowValues[0];
+
+            // Check if this DB entry was created AFTER mail was sent
+            const dbEntryTime = new Date(fullRowValues[8]);
+            if (mailSentTime && dbEntryTime > mailSentTime) {
+              // Entry made AFTER mail sent → delete directly, no approval needed
+              db.getRange(foundRow, 11).setValue('DELETED');
+              db.getRange(foundRow, 9).setValue(new Date());
+              sheet.getRange(actualRow, 1, 1, 6).clearContent();
+              console.log("Post-mail NEW entry delete — removed directly: " + realOrderId);
+              continue;
+            }
+
+            // Entry made BEFORE mail sent → needs approval
+            saveToQueue(
+              ss, sheetName, actualRow, col,
+              JSON.stringify(fullRowValues),
+              values, userEmail, realOrderId,
+              "DELETE"
+            );
+            sheet.getRange(actualRow, 1, 1, 6).setValues([[
+              fullRowValues[2],
+              fullRowValues[3],
+              fullRowValues[4],
+              fullRowValues[5],
+              fullRowValues[6],
+              fullRowValues[7]
+            ]]);
+            ss.toast("⚠️ Delete request queued for approval.", "Pending Approval", 5);
+          }
+          continue;
+        }
+
+        if (isDbEdit) {
+          if (col === 1) continue;
+
+          // Check if this DB entry was created AFTER mail was sent
+          const dbEntryTime = new Date(dbData[foundDbIndex][8]);
+          if (mailSentTime && dbEntryTime > mailSentTime) {
+            // Entry made AFTER mail sent → edit directly, no approval needed
+            const editRecord = [
+              orderId, sheetName, srNo, normalizedDate,
+              customer, item, rate, qty,
+              dbData[foundDbIndex][8], // keep original entry timestamp
+              userEmail, 'ACTIVE'
+            ];
+            db.getRange(foundRow, 1, 1, 11).setValues([editRecord]);
+            sheet.getRange(actualRow, 1, 1, 6).setValues([values]);
+            console.log("Post-mail NEW entry edit — updated directly: " + orderId);
+            continue;
+          }
+
+          // Entry made BEFORE mail sent → needs approval
+          const oldValue = e.oldValue !== undefined ? e.oldValue : "";
+          saveToQueue(ss, sheetName, actualRow, col, oldValue, values, userEmail, orderId, "EDIT");
+
+        } else {
+          // Brand new entry after mail sent → write directly to DB
+          const newRecord = [
+            orderId, sheetName, srNo, normalizedDate,
+            customer, item, rate, qty,
+            new Date(), userEmail, 'ACTIVE'
+          ];
+          db.appendRow(newRecord);
+          sheet.getRange(actualRow, 1, 1, 6).setValues([values]);
+          console.log("New entry after mail sent — written directly to DB: " + orderId);
+        }
+        continue;
+      }
+
+      // ============================================================
+      //  BEFORE MAIL SENT FLOW
+      // ============================================================
+      if (isDeleted) {
+        if (isDbEdit) {
+          db.getRange(foundRow, 11).setValue('DELETED');
+          db.getRange(foundRow, 9).setValue(new Date());
+          sheet.getRange(actualRow, 1, 1, 6).clearContent();
+          console.log("Before-mail delete: marked DELETED in DB for row " + actualRow);
+        }
+        continue;
+      }
+
+      if (isDbEdit) {
+        const originalTimestamp = dbData[foundDbIndex][8];
+        const editRecord = [
+          orderId, sheetName, srNo, normalizedDate,
+          customer, item, rate, qty,
+          originalTimestamp,
+          userEmail, 'ACTIVE'
+        ];
+        db.getRange(foundRow, 1, 1, 11).setValues([editRecord]);
+        sheet.getRange(actualRow, 1, 1, 6).setValues([values]);
+        console.log("DB edit updated for orderId: " + orderId);
+
+      } else {
+        const newRecord = [
+          orderId, sheetName, srNo, normalizedDate,
+          customer, item, rate, qty,
+          new Date(), userEmail, 'ACTIVE'
+        ];
+        db.appendRow(newRecord);
+        sheet.getRange(actualRow, 1, 1, 6).setValues([values]);
+        console.log("New DB entry created for orderId: " + orderId);
+      }
+    }
+
+  } catch (err) {
+    console.error("handleEdit error: " + err);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+
+// ============================================================
+//  SAVE TO QUEUE
+//  Column O (index 14) = Approver Remarks
+//
+//  KEY FIX: if an EDIT arrives for a cell that already has a
+//  PENDING/MAIL_SENT DELETE entry for the same entity+row+col,
+//  the DELETE is cancelled (set to CANCELLED) and this edit is
+//  recorded as a fresh EDIT — preventing a duplicate email.
+// ============================================================
+function saveToQueue(ss, sheetName, row, col, oldValue, newValues, userEmail, orderId, actionType) {
+
+  const queueSheet = ss.getSheetByName(APPROVAL_QUEUE_SHEET);
+  if (!queueSheet) { console.error("APPROVAL_QUEUE sheet not found!"); return; }
+
+  actionType = actionType || "EDIT";
+
+  const newValue  = (actionType === "DELETE") ? "DELETED" : (newValues[col - 1] !== undefined ? newValues[col - 1] : "");
+  const colLetter = columnToLetter(col);
+  const cellRef   = colLetter + row;
+
+  const data  = queueSheet.getDataRange().getValues();
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd");
+
+  // ── Step 1: If this is an EDIT, check for any PENDING/MAIL_SENT DELETE
+  //            entry on the same entity + row + col and cancel it first.
+  //            This handles the "clear cell then retype" case that previously
+  //            sent two separate approval emails (one DELETE, one EDIT).
+  if (actionType === "EDIT") {
+    for (let i = 1; i < data.length; i++) {
+      const rowTimestamp = data[i][9]
+        ? Utilities.formatDate(new Date(data[i][9]), Session.getScriptTimeZone(), "yyyyMMdd")
+        : "";
+      const rowStatus = data[i][10];
+      const rowEntity = data[i][1];
+      const rowRow    = data[i][2];
+      const rowCol    = data[i][3];
+      const rowAction = data[i][13] || "EDIT";
+
+      if (
+        rowEntity    === sheetName &&
+        rowRow       === row       &&
+        rowCol       === col       &&
+        rowTimestamp === today     &&
+        rowAction    === "DELETE"  &&
+        (rowStatus === "PENDING" || rowStatus === "MAIL_SENT")
+      ) {
+        // Retrieve the original pre-delete value to use as oldValue for the EDIT
+        let extractedOldValue = oldValue;
+        try {
+          // DELETE entries store the full DB row JSON in col E (index 4).
+          // The per-column old value is inside that JSON at the matching col index.
+          // col 2=date[3], 3=customer[4], 4=item[5], 5=rate[6], 6=qty[7]
+          const colToDbIndex = { 2: 3, 3: 4, 4: 5, 5: 6, 6: 7 };
+          const dbRow = JSON.parse(data[i][4]);
+          if (colToDbIndex[col] !== undefined && dbRow[colToDbIndex[col]] !== undefined) {
+            extractedOldValue = dbRow[colToDbIndex[col]];
+          }
+        } catch(err) { /* keep oldValue as-is */ }
+
+        queueSheet.getRange(i + 1, 11).setValue("CANCELLED");
+        queueSheet.getRange(i + 1, 13).setValue(new Date());
+        console.log("Cancelled stale DELETE queue entry for " + cellRef +
+                    " — superseded by new EDIT [row=" + row + " col=" + col + "]");
+
+        // Update oldValue so the EDIT entry correctly shows what was there before
+        oldValue = extractedOldValue;
+        break;
+      }
+    }
+  }
+
+  // ── Step 2: Normal de-dup — update an existing PENDING/MAIL_SENT entry
+  //            of the SAME actionType for this entity+row+col today.
+  for (let i = 1; i < data.length; i++) {
+    const rowTimestamp = data[i][9]
+      ? Utilities.formatDate(new Date(data[i][9]), Session.getScriptTimeZone(), "yyyyMMdd")
+      : "";
+    const rowStatus = data[i][10];
+    const rowEntity = data[i][1];
+    const rowRow    = data[i][2];
+    const rowCol    = data[i][3];
+    const rowAction = data[i][13] || "EDIT";
+
+    if (
+      rowEntity    === sheetName  &&
+      rowRow       === row        &&
+      rowCol       === col        &&
+      rowTimestamp === today      &&
+      rowAction    === actionType &&
+      (rowStatus === "PENDING" || rowStatus === "MAIL_SENT")
+    ) {
+      queueSheet.getRange(i + 1, 6).setValue(newValue);
+      queueSheet.getRange(i + 1, 7).setValue(JSON.stringify(newValues));
+      queueSheet.getRange(i + 1, 10).setValue(new Date());
+      queueSheet.getRange(i + 1, 11).setValue("PENDING");
+      queueSheet.getRange(i + 1, 15).setValue("");  // clear any prior remarks on re-queue
+      console.log("Updated existing queue entry for " + cellRef + " [" + actionType + "]");
+      return;
+    }
+  }
+
+  // ── Step 3: No existing entry — append a new row.
+  const requestId = Utilities.getUuid();
+  queueSheet.appendRow([
+    requestId,                 // A - Request ID
+    sheetName,                 // B - Entity
+    row,                       // C - Row
+    col,                       // D - Col
+    oldValue,                  // E - Old Value
+    newValue,                  // F - New Value
+    JSON.stringify(newValues),  // G - Full row JSON
+    orderId,                   // H - Order ID
+    userEmail,                 // I - Edited By
+    new Date(),                // J - Last Edit Timestamp
+    "PENDING",                 // K - Status
+    "",                        // L - Group ID
+    "",                        // M - Actioned At
+    actionType,                // N - Action Type (EDIT / DELETE)
+    ""                         // O - Approver Remarks
+  ]);
+
+  console.log("Queued [" + actionType + "]: " + cellRef + " | entity: " + sheetName + " | row: " + row);
+}
+
+
+// ============================================================
+//  BATCH SENDER — runs every 5 minutes via trigger
+// ============================================================
+function sendPendingApprovalEmails() {
+
+  const ss         = SpreadsheetApp.getActiveSpreadsheet();
+  const queueSheet = ss.getSheetByName(APPROVAL_QUEUE_SHEET);
+  if (!queueSheet) return;
+
+  const data = queueSheet.getDataRange().getValues();
+  const now  = new Date();
+  const tz   = Session.getScriptTimeZone();
+
+  const groups = {};
+
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][10] !== "PENDING") continue;
+
+    const lastEditTime = data[i][9] ? new Date(data[i][9]) : null;
+    if (!lastEditTime) continue;
+
+    const minutesAgo = (now - lastEditTime) / 1000 / 60;
+    if (minutesAgo < BATCH_WAIT_MINUTES) continue;
+
+    const entity     = data[i][1];
+    const sheetRow   = data[i][2];
+    const actionType = data[i][13] || "EDIT";
+    const groupKey   = entity + "|" + sheetRow + "|" + actionType;
+
+    if (!groups[groupKey]) {
+      let fullRow = [];
+      if (actionType === "DELETE") {
+        try {
+          const dbRow = JSON.parse(data[i][4]);
+          fullRow = [
+            dbRow[2],  // srNo
+            dbRow[3],  // date
+            dbRow[4],  // customer
+            dbRow[5],  // item
+            dbRow[6],  // rate
+            dbRow[7]   // qty
+          ];
+        } catch(e) { fullRow = []; }
+      } else {
+        try { fullRow = JSON.parse(data[i][6]); } catch(e) { fullRow = []; }
+      }
+
+      groups[groupKey] = {
+        entity:     entity,
+        sheetRow:   sheetRow,
+        userEmail:  data[i][8],
+        actionType: actionType,
+        fullRow:    fullRow,
+        cells: []
+      };
+    }
+
+    groups[groupKey].cells.push({
+      queueRow:  i + 1,
+      requestId: data[i][0],
+      col:       data[i][3],
+      oldValue:  data[i][4],
+      newValue:  data[i][5],
+      cellRef:   columnToLetter(data[i][3]) + data[i][2]
+    });
+  }
+
+  const groupKeys = Object.keys(groups);
+  if (groupKeys.length === 0) return;
+
+  for (const key of groupKeys) {
+
+    const group         = groups[key];
+    const approverEmail = getApproverEmail(ss, group.entity);
+    if (!approverEmail) {
+      console.error("No approver for " + group.entity);
+      continue;
+    }
+
+    const groupId = Utilities.getUuid();
+
+    for (const cell of group.cells) {
+      queueSheet.getRange(cell.queueRow, 11).setValue("MAIL_SENT");
+      queueSheet.getRange(cell.queueRow, 12).setValue(groupId);
+    }
+
+    const webAppUrl  = getWebAppUrl();
+    // Links now open a remarks form instead of acting directly
+    const approveUrl = webAppUrl + "?action=approve&groupId=" + groupId;
+    const rejectUrl  = webAppUrl + "?action=reject&groupId="  + groupId;
+    const editedAt   = Utilities.formatDate(now, tz, "dd/MM/yyyy HH:mm");
+
+    const isDelete = group.actionType === "DELETE";
+    const fullRow  = group.fullRow;
+
+    const changedCols = {};
+    for (const cell of group.cells) {
+      changedCols[cell.col] = { oldValue: cell.oldValue, newValue: cell.newValue };
+    }
+
+    const colLabels = { 2: "Date", 3: "Customer", 4: "Item", 5: "Rate", 6: "Qty" };
+
+    const rowFields = [
+      { col: 2, label: "Date",     value: fullRow[1] ? Utilities.formatDate(new Date(fullRow[1]), tz, "dd/MM/yyyy") : "-" },
+      { col: 3, label: "Customer", value: fullRow[2] },
+      { col: 4, label: "Item",     value: fullRow[3] },
+      { col: 5, label: "Rate",     value: fullRow[4] },
+      { col: 6, label: "Qty",      value: fullRow[5] }
+    ];
+
+    let snapshotRows = "";
+    for (const field of rowFields) {
+      const isChanged = isDelete ? true : (changedCols[field.col] !== undefined);
+      const oldVal    = (!isDelete && isChanged) ? changedCols[field.col].oldValue : "";
+      const newVal    = (!isDelete && isChanged) ? changedCols[field.col].newValue : "";
+      snapshotRows +=
+        "<tr style='background:" + (isChanged ? "#fff8e1" : "#ffffff") + "'>" +
+        "<td style='padding:8px 14px;font-weight:600;color:#374151;border:1px solid #e5e7eb'>" + field.label + "</td>" +
+        "<td style='padding:8px 14px;border:1px solid #e5e7eb;color:" + (isDelete ? "#6b7280" : "#111827") + "'>" +
+          (isDelete
+            ? "<span style='text-decoration:line-through;color:#9ca3af'>" + field.value + "</span>"
+            : (isChanged ? "<span style='text-decoration:line-through;color:#9ca3af'>" + oldVal + "</span>" : field.value)) +
+        "</td>" +
+        "<td style='padding:8px 14px;border:1px solid #e5e7eb'>" +
+          (isDelete
+            ? "<span style='color:#dc3545;font-weight:bold'>🗑 DELETED</span>"
+            : (isChanged
+                ? "<span style='color:#16a34a;font-weight:bold'>→ " + newVal + "</span>"
+                : "<span style='color:#6b7280'>—</span>")) +
+        "</td>" +
+        "</tr>";
+    }
+
+    const totalChanges  = isDelete ? 5 : group.cells.length;
+    const changedLabels = isDelete
+      ? "All fields (Full row delete)"
+      : group.cells.map(c => colLabels[c.col] || ("Col " + c.col)).join(", ");
+
+    const entityColors = {
+      "SMW":   { bg: "#0F1F3D", accent: "#3b82f6" },
+      "OMAT":  { bg: "#1a3a2a", accent: "#16a34a" },
+      "Noble": { bg: "#3b1f0f", accent: "#f97316" }
+    };
+    const theme       = entityColors[group.entity] || { bg: "#1e293b", accent: "#6366f1" };
+    const actionColor = isDelete ? "#dc3545" : "#f59e0b";
+    const actionIcon  = isDelete ? "🗑️" : "✏️";
+    const actionLabel = isDelete ? "DELETE REQUEST" : "EDIT REQUEST";
+
+    const html =
+      "<div style='font-family:Segoe UI,Arial,sans-serif;max-width:640px;margin:0 auto'>" +
+
+      "<div style='background:" + theme.bg + ";border-radius:8px 8px 0 0;padding:24px 28px'>" +
+      "<div style='display:flex;align-items:center;justify-content:space-between'>" +
+      "<div>" +
+      "<div style='color:#94a3b8;font-size:11px;letter-spacing:2px;text-transform:uppercase;margin-bottom:4px'>Order Book System</div>" +
+      "<div style='color:#ffffff;font-size:22px;font-weight:700;letter-spacing:0.5px'>" + group.entity + "</div>" +
+      "</div>" +
+      "<div style='background:" + actionColor + ";color:white;padding:6px 14px;border-radius:20px;" +
+        "font-size:12px;font-weight:700;letter-spacing:1px'>" + actionIcon + " " + actionLabel + "</div>" +
+      "</div>" +
+      "</div>" +
+
+      "<div style='background:" + actionColor + ";padding:10px 28px;color:white;font-size:13px;font-weight:600'>" +
+      "⚠️ " + (isDelete ? "A row deletion has been requested and is pending your approval." :
+        "Changes to an existing order require your approval before they take effect.") +
+      "</div>" +
+
+      "<div style='background:#f8fafc;padding:20px 28px;border-bottom:1px solid #e5e7eb'>" +
+      "<table width='100%' cellpadding='0' cellspacing='0'>" +
+      "<tr>" +
+      "<td style='width:50%;padding-bottom:12px'>" +
+        "<div style='font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:1px;margin-bottom:3px'>Changed By</div>" +
+        "<div style='font-size:14px;color:#111827;font-weight:600'>👤 " + group.userEmail + "</div>" +
+      "</td>" +
+      "<td style='width:50%;padding-bottom:12px'>" +
+        "<div style='font-size:11px;color:#6b7280;color:#6b7280;text-transform:uppercase;letter-spacing:1px;margin-bottom:3px'>Date &amp; Time</div>" +
+        "<div style='font-size:14px;color:#111827;font-weight:600'>🕐 " + editedAt + "</div>" +
+      "</td>" +
+      "</tr>" +
+      "<tr>" +
+      "<td>" +
+        "<div style='font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:1px;margin-bottom:3px'>Sheet Row</div>" +
+        "<div style='font-size:14px;color:#111827;font-weight:600'>📋 Row " + group.sheetRow + "</div>" +
+      "</td>" +
+      "<td>" +
+        "<div style='font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:1px;margin-bottom:3px'>Fields Changed</div>" +
+        "<div style='font-size:14px;color:#111827;font-weight:600'>🔢 " + totalChanges + " (" + changedLabels + ")</div>" +
+      "</td>" +
+      "</tr>" +
+      "</table>" +
+      "</div>" +
+
+      "<div style='padding:20px 28px'>" +
+      "<div style='font-size:13px;font-weight:700;color:#374151;margin-bottom:10px;" +
+        "text-transform:uppercase;letter-spacing:1px'>📦 Order Row Snapshot</div>" +
+      "<table width='100%' cellpadding='0' cellspacing='0' style='border-collapse:collapse;border:1px solid #e5e7eb;border-radius:6px;overflow:hidden'>" +
+      "<tr style='background:" + theme.bg + "'>" +
+      "<th style='padding:10px 14px;text-align:left;color:#94a3b8;font-size:11px;letter-spacing:1px;font-weight:600;border:1px solid #374151'>FIELD</th>" +
+      "<th style='padding:10px 14px;text-align:left;color:#94a3b8;font-size:11px;letter-spacing:1px;font-weight:600;border:1px solid #374151'>CURRENT VALUE</th>" +
+      "<th style='padding:10px 14px;text-align:left;color:#94a3b8;font-size:11px;letter-spacing:1px;font-weight:600;border:1px solid #374151'>" +
+        (isDelete ? "ACTION" : "NEW VALUE") + "</th>" +
+      "</tr>" +
+      snapshotRows +
+      "</table>" +
+      "<div style='margin-top:8px;font-size:11px;color:#9ca3af'>🟡 Highlighted rows indicate changed fields</div>" +
+      "</div>" +
+
+      // ── Action buttons — now open the remarks form page ──
+      "<div style='padding:20px 28px;background:#f8fafc;border-top:1px solid #e5e7eb;border-bottom:1px solid #e5e7eb'>" +
+      "<div style='font-size:13px;color:#374151;margin-bottom:16px;font-weight:600'>" +
+        "Click a button below to review — you will be asked to add remarks before confirming.</div>" +
+      "<table cellpadding='0' cellspacing='0'><tr>" +
+      "<td style='padding-right:12px'>" +
+      "<a href='" + approveUrl + "' style='background:#16a34a;color:white;padding:12px 28px;" +
+        "text-decoration:none;border-radius:6px;font-weight:700;font-size:14px;" +
+        "display:inline-block;letter-spacing:0.5px'>✅ APPROVE</a>" +
+      "</td>" +
+      "<td>" +
+      "<a href='" + rejectUrl + "' style='background:#dc3545;color:white;padding:12px 28px;" +
+        "text-decoration:none;border-radius:6px;font-weight:700;font-size:14px;" +
+        "display:inline-block;letter-spacing:0.5px'>❌ REJECT</a>" +
+      "</td>" +
+      "</tr></table>" +
+      "</div>" +
+
+      "<div style='padding:14px 28px;background:#f1f5f9;border-radius:0 0 8px 8px'>" +
+      "<div style='font-size:11px;color:#94a3b8;line-height:1.6'>" +
+      "This is an automated message from the <b>" + group.entity + " Order Book System</b>. " +
+      "You will be prompted to enter remarks before the action is confirmed. " +
+      "Approving will " + (isDelete ? "permanently delete this row." : "apply the changes to the sheet.") +
+      " Rejecting will " + (isDelete ? "retain the row as-is." : "revert all changes to their original values.") +
+      "<br>Group ID: " + groupId +
+      "</div>" +
+      "</div>" +
+
+      "</div>";
+
+    try {
+      MailApp.sendEmail({
+        to:       approverEmail,
+        subject:  (isDelete ? "🗑️ Delete Approval" : "✏️ Edit Approval") +
+                  " | " + group.entity +
+                  " | Row " + group.sheetRow +
+                  " | " + group.userEmail +
+                  " | " + editedAt,
+        htmlBody: html
+      });
+      console.log("Approval email sent for group " + groupId + " | " + key);
+    } catch (err) {
+      console.error("Mail failed for group " + groupId + ": " + err);
+      for (const cell of group.cells) {
+        queueSheet.getRange(cell.queueRow, 11).setValue("PENDING");
+        queueSheet.getRange(cell.queueRow, 12).setValue("");
+      }
+    }
+  }
+}
+
+
+// ============================================================
+//  doGet — serves the remarks form page via HtmlService template
+//  google.script.run calls processApproval() directly from
+//  the page — no redirect, no POST, no cross-origin issues.
+// ============================================================
+function doGet(e) {
+
+  const action  = e.parameter.action;
+  const groupId = e.parameter.groupId;
+
+  if (!action || !groupId) {
+    return HtmlService.createHtmlOutput(_errorPage("Invalid request — missing action or groupId."));
+  }
+
+  const ss         = SpreadsheetApp.getActiveSpreadsheet();
+  const queueSheet = ss.getSheetByName(APPROVAL_QUEUE_SHEET);
+  if (!queueSheet) {
+    return HtmlService.createHtmlOutput(_errorPage("APPROVAL_QUEUE sheet not found."));
+  }
+
+  const data      = queueSheet.getDataRange().getValues();
+  const matchRows = [];
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][11] === groupId) matchRows.push({ idx: i + 1, data: data[i] });
+  }
+
+  if (matchRows.length === 0) {
+    return HtmlService.createHtmlOutput(_errorPage("No records found for this group. It may have already been processed."));
+  }
+
+  const currentStatus = matchRows[0].data[10];
+  if (currentStatus !== "MAIL_SENT") {
+    return HtmlService.createHtmlOutput(_alreadyProcessedPage(currentStatus, matchRows[0].data));
+  }
+
+  // Build the remarks form page
+  const entity     = matchRows[0].data[1];
+  const sheetRow   = matchRows[0].data[2];
+  const actionType = matchRows[0].data[13] || "EDIT";
+  const editedBy   = matchRows[0].data[8];
+  const tz         = Session.getScriptTimeZone();
+
+  const isDelete  = actionType === "DELETE";
+  const isApprove = action === "approve";
+
+  const actionColor = isApprove ? "#16a34a" : "#dc3545";
+  const actionLabel = isApprove ? "APPROVE" : "REJECT";
+  const actionEmoji = isApprove ? "✅" : "❌";
+
+  const entityColors = { "SMW": "#0F1F3D", "OMAT": "#1a3a2a", "Noble": "#3b1f0f" };
+  const headerBg = entityColors[entity] || "#1e293b";
+
+  // Snapshot rows
+  let fullRow = [];
+  if (isDelete) {
+    try { const d = JSON.parse(matchRows[0].data[4]); fullRow = [d[2],d[3],d[4],d[5],d[6],d[7]]; } catch(e){}
+  } else {
+    try { fullRow = JSON.parse(matchRows[0].data[6]); } catch(e){}
+  }
+
+  const changedCols = {};
+  for (const r of matchRows) changedCols[r.data[3]] = { old: r.data[4], nw: r.data[5] };
+
+  const fieldDefs = [
+    { col:2, label:"Date",     val: fullRow[1] ? Utilities.formatDate(new Date(fullRow[1]), tz, "dd/MM/yyyy") : "-" },
+    { col:3, label:"Customer", val: fullRow[2] },
+    { col:4, label:"Item",     val: fullRow[3] },
+    { col:5, label:"Rate",     val: fullRow[4] },
+    { col:6, label:"Qty",      val: fullRow[5] }
+  ];
+
+  let snapshotHtml = "";
+  for (const f of fieldDefs) {
+    const changed = isDelete || changedCols[f.col] !== undefined;
+    const oldV = (!isDelete && changed) ? changedCols[f.col].old : "";
+    const newV = (!isDelete && changed) ? changedCols[f.col].nw  : "";
+    snapshotHtml +=
+      "<tr style='background:" + (changed ? "#fff8e1" : "#fff") + "'>" +
+      "<td class='fl'>" + f.label + "</td>" +
+      "<td class='fc'>" + (isDelete ? "<s class='gr'>" + f.val + "</s>" : changed ? "<s class='gr'>" + oldV + "</s>" : f.val) + "</td>" +
+      "<td class='fc'>" + (isDelete ? "<b class='rd'>🗑 DELETED</b>" : changed ? "<b class='gn'>→ " + newV + "</b>" : "<span class='gr'>—</span>") + "</td>" +
+      "</tr>";
+  }
+
+  const warningStyle = isApprove
+    ? "background:#fef3c7;border:1px solid #fcd34d;color:#92400e"
+    : "background:#fee2e2;border:1px solid #fca5a5;color:#7f1d1d";
+  const warningText = isApprove
+    ? "You are about to <b>approve</b> this request. Remarks are required."
+    : "You are about to <b>reject</b> this request. Please state your reason (required).";
+
+  // ── The HTML page uses google.script.run to call processApproval() ──
+  // This is the only cross-origin-safe method in Apps Script HtmlService.
+  const html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>" +
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>" +
+    "<title>" + actionLabel + " — " + entity + "</title>" +
+    "<style>" +
+    "*{box-sizing:border-box;margin:0;padding:0}" +
+    "body{font-family:'Segoe UI',Arial,sans-serif;background:#f1f5f9;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}" +
+    ".card{background:#fff;border-radius:12px;box-shadow:0 4px 24px rgba(0,0,0,.1);max-width:600px;width:100%;overflow:hidden}" +
+    ".hdr{background:" + headerBg + ";padding:20px 24px}" +
+    ".hdr .ent{color:#fff;font-size:20px;font-weight:700}" +
+    ".hdr .sub{color:#94a3b8;font-size:11px;letter-spacing:2px;text-transform:uppercase;margin-bottom:4px}" +
+    ".badge{display:inline-block;background:" + actionColor + ";color:#fff;padding:5px 14px;border-radius:20px;font-size:12px;font-weight:700;margin-top:10px}" +
+    ".meta{background:#f8fafc;padding:16px 24px;border-bottom:1px solid #e5e7eb;font-size:13px;color:#374151}" +
+    ".meta b{color:#111827}" +
+    ".sec{padding:20px 24px}" +
+    ".sec-t{font-size:12px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:1px;margin-bottom:10px}" +
+    "table{width:100%;border-collapse:collapse;font-size:13px}" +
+    "th{background:" + headerBg + ";color:#94a3b8;padding:9px 12px;text-align:left;font-size:11px;letter-spacing:1px;border:1px solid rgba(255,255,255,.1)}" +
+    ".fl{padding:8px 12px;font-weight:600;color:#374151;border:1px solid #e5e7eb}" +
+    ".fc{padding:8px 12px;border:1px solid #e5e7eb}" +
+    ".gr{color:#9ca3af;text-decoration:line-through}" +
+    ".gn{color:#16a34a;font-weight:bold}" +
+    ".rd{color:#dc3545;font-weight:bold}" +
+    ".rem{padding:0 24px 20px}" +
+    "textarea{width:100%;min-height:90px;border:2px solid #e5e7eb;border-radius:8px;padding:12px;font-size:14px;font-family:inherit;resize:vertical;outline:none;transition:border-color .2s}" +
+    "textarea:focus{border-color:" + actionColor + "}" +
+    ".cc{font-size:11px;color:#9ca3af;text-align:right;margin-top:4px}" +
+    ".warn{border-radius:6px;padding:10px 14px;font-size:13px;margin-bottom:12px;" + warningStyle + "}" +
+    ".req{font-size:12px;color:#ef4444;margin-bottom:8px}" +
+    ".btns{padding:16px 24px 24px;display:flex;gap:12px}" +
+    ".btn{flex:1;padding:14px;border:none;border-radius:8px;font-size:15px;font-weight:700;cursor:pointer;transition:opacity .2s}" +
+    ".ba{background:" + actionColor + ";color:#fff}" +
+    ".ba:hover{opacity:.88}" +
+    ".bc{background:#e5e7eb;color:#374151}" +
+    ".bc:hover{background:#d1d5db}" +
+    ".spin{display:none;padding:20px;text-align:center;font-size:14px;color:#6b7280}" +
+    ".result{display:none;padding:24px;text-align:center}" +
+    ".result h2{margin-bottom:8px}" +
+    ".result p{font-size:14px;color:#374151;line-height:1.7;margin-bottom:8px}" +
+    ".rbox{background:#f8fafc;border-left:4px solid " + actionColor + ";border-radius:0 8px 8px 0;padding:12px 16px;margin-top:12px;font-size:14px;color:#111827;text-align:left}" +
+    ".rl{font-size:11px;color:#9ca3af;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px}" +
+    "</style></head><body>" +
+    "<div class='card'>" +
+    "<div class='hdr'><div class='sub'>Order Book System</div><div class='ent'>" + entity + "</div>" +
+    "<div class='badge'>" + actionEmoji + " " + actionLabel + " REQUEST</div></div>" +
+    "<div class='meta'>Request for <b>" + (isDelete?"DELETE":"EDIT") + "</b> by <b>" + editedBy + "</b> &nbsp;|&nbsp; Row <b>" + sheetRow + "</b></div>" +
+    "<div class='sec'><div class='sec-t'>📦 Order Row Snapshot</div>" +
+    "<table><tr><th>FIELD</th><th>CURRENT VALUE</th><th>" + (isDelete?"ACTION":"NEW VALUE") + "</th></tr>" +
+    snapshotHtml + "</table></div>" +
+    "<div class='rem'>" +
+    "<div class='sec-t'>💬 Approver Remarks</div>" +
+    "<div class='warn'>" + warningText + "</div>" +
+    "<div class='req'>* Required to proceed.</div>" +
+    "<textarea id='rem' maxlength='500' placeholder='Enter your remarks here...' oninput=\"document.getElementById('cc').textContent=this.value.length\"></textarea>" +
+    "<div class='cc'><span id='cc'>0</span> / 500</div></div>" +
+    "<div class='btns' id='btns'>" +
+    "<button class='btn ba' onclick='go()'>" + actionEmoji + " Confirm " + actionLabel + "</button>" +
+    "<button class='btn bc' onclick='history.back()'>Cancel</button></div>" +
+    "<div class='spin' id='spin'>⏳ Processing…</div>" +
+    "<div class='result' id='result'></div>" +
+    "</div>" +
+    "<script>" +
+    "function go(){" +
+    "  var r=document.getElementById('rem').value.trim();" +
+    "  if(!r){alert('Please enter remarks before confirming.');return;}" +
+    "  document.getElementById('btns').style.display='none';" +
+    "  document.getElementById('spin').style.display='block';" +
+    "  google.script.run" +
+    "    .withSuccessHandler(function(html){" +
+    "      document.getElementById('spin').style.display='none';" +
+    "      document.getElementById('result').style.display='block';" +
+    "      document.getElementById('result').innerHTML=html;" +
+    "    })" +
+    "    .withFailureHandler(function(err){" +
+    "      document.getElementById('spin').style.display='none';" +
+    "      document.getElementById('btns').style.display='flex';" +
+    "      alert('Error: '+err.message);" +
+    "    })" +
+    "    .processApproval('" + groupId + "','" + action + "',r);" +
+    "}" +
+    "</script>" +
+    "</body></html>";
+
+  return HtmlService.createHtmlOutput(html)
+    .setTitle(actionLabel + " — " + entity + " Order Book")
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+
+// ============================================================
+//  processApproval — server-side function called by
+//  google.script.run from the HtmlService remarks page.
+//  Returns an HTML string shown inline on the same page.
+// ============================================================
+function processApproval(groupId, decision, remarks) {
+
+  remarks = (remarks || "").toString().trim();
+  if (!groupId || !decision) return "<p style='color:red'>❌ Missing groupId or decision.</p>";
+  if (!remarks)              return "<p style='color:red'>❌ Remarks are required.</p>";
+
+  const ss         = SpreadsheetApp.getActiveSpreadsheet();
+  const queueSheet = ss.getSheetByName(APPROVAL_QUEUE_SHEET);
+  if (!queueSheet) return "<p style='color:red'>❌ APPROVAL_QUEUE sheet not found.</p>";
+
+  const data      = queueSheet.getDataRange().getValues();
+  const matchRows = [];
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][11] === groupId) matchRows.push({ idx: i + 1, data: data[i] });
+  }
+
+  if (matchRows.length === 0) return "<p style='color:red'>❌ No records found. Already processed?</p>";
+
+  if (matchRows[0].data[10] !== "MAIL_SENT") {
+    const st = matchRows[0].data[10];
+    const rm = matchRows[0].data[14] || "—";
+    return "<h2 style='color:#374151'>ℹ️ Already " + st + "</h2><p style='color:#6b7280;font-size:14px'>Remarks: " + rm + "</p>";
+  }
+
+  const entity     = matchRows[0].data[1];
+  const sheetRow   = matchRows[0].data[2];
+  const actionType = matchRows[0].data[13] || "EDIT";
+  const now        = new Date();
+
+  if (decision === "approve") {
+
+    if (actionType === "DELETE") {
+      const db      = ss.getSheetByName("ORDER_BOOK_DB");
+      const sheet   = ss.getSheetByName(entity);
+      const orderId = matchRows[0].data[7];
+      if (db) {
+        const dbData = db.getLastRow() >= 2 ? db.getRange(2,1,db.getLastRow()-1,11).getValues() : [];
+        for (let i = 0; i < dbData.length; i++) {
+          if (dbData[i][0] === orderId && dbData[i][10] === "ACTIVE") {
+            db.getRange(i+2,11).setValue("DELETED");
+            db.getRange(i+2,9).setValue(now);
+            break;
+          }
+        }
+      }
+      if (sheet) sheet.getRange(sheetRow,1,1,6).clearContent();
+    }
+
+    for (const r of matchRows) {
+      queueSheet.getRange(r.idx,11).setValue("APPROVED");
+      queueSheet.getRange(r.idx,13).setValue(now);
+      queueSheet.getRange(r.idx,15).setValue(remarks);
+    }
+
+    const detail = actionType === "DELETE"
+      ? "The row has been deleted from the sheet and marked DELETED in the database."
+      : "The edited values have been applied to the sheet.";
+    return _resultHtml("approved", entity, sheetRow, actionType, remarks, detail);
+
+  } else if (decision === "reject") {
+
+    const sheet = ss.getSheetByName(entity);
+    if (actionType !== "DELETE" && sheet) {
+      for (const r of matchRows) {
+        sheet.getRange(sheetRow, r.data[3]).setValue(r.data[4]);
+        console.log("Reverted " + entity + " row " + sheetRow + " col " + r.data[3] + " → " + r.data[4]);
+      }
+    }
+
+    for (const r of matchRows) {
+      queueSheet.getRange(r.idx,11).setValue("REJECTED");
+      queueSheet.getRange(r.idx,13).setValue(now);
+      queueSheet.getRange(r.idx,15).setValue(remarks);
+    }
+
+    const detail = actionType === "DELETE"
+      ? "The row has been retained as-is in the sheet."
+      : "All edited values have been reverted to their original values.";
+    return _resultHtml("rejected", entity, sheetRow, actionType, remarks, detail);
+  }
+
+  return "<p style='color:red'>❌ Unknown decision: " + decision + "</p>";
+}
+
+
+// ============================================================
+//  HTML PAGE HELPERS
+// ============================================================
+
+function _errorPage(msg) {
+  return "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" +
+    "body{font-family:Segoe UI,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f1f5f9;margin:0}" +
+    ".box{background:white;border-radius:12px;padding:32px;max-width:480px;text-align:center;box-shadow:0 4px 24px rgba(0,0,0,.1)}" +
+    "h2{color:#dc3545;margin-bottom:12px} p{color:#374151;font-size:14px;line-height:1.6}" +
+    "</style></head><body><div class='box'><h2>❌ Error</h2><p>" + msg + "</p></div></body></html>";
+}
+
+function _alreadyProcessedPage(status, rowData) {
+  const entity   = rowData[1];
+  const sheetRow = rowData[2];
+  const remarks  = rowData[14] || "—";
+  const actionedAt = rowData[12]
+    ? Utilities.formatDate(new Date(rowData[12]), Session.getScriptTimeZone(), "dd/MM/yyyy HH:mm")
+    : "—";
+  const color = status === "APPROVED" ? "#16a34a" : "#dc3545";
+  const icon  = status === "APPROVED" ? "✅" : "❌";
+
+  return "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" +
+    "body{font-family:Segoe UI,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f1f5f9;margin:0}" +
+    ".box{background:white;border-radius:12px;padding:32px;max-width:500px;width:100%;box-shadow:0 4px 24px rgba(0,0,0,.1)}" +
+    "h2{color:" + color + ";margin-bottom:12px} p{color:#374151;font-size:14px;line-height:1.8}" +
+    ".badge{display:inline-block;background:" + color + ";color:white;padding:4px 14px;border-radius:20px;font-size:13px;font-weight:700;margin-bottom:16px}" +
+    ".remarks-box{background:#f8fafc;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;margin-top:14px;font-size:13px;color:#374151}" +
+    ".label{font-size:11px;color:#9ca3af;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px}" +
+    "</style></head><body><div class='box'>" +
+    "<div class='badge'>" + icon + " Already " + status + "</div>" +
+    "<h2>This request has already been " + status.toLowerCase() + ".</h2>" +
+    "<p>Entity: <b>" + entity + "</b> &nbsp;|&nbsp; Row: <b>" + sheetRow + "</b><br>Actioned at: <b>" + actionedAt + "</b></p>" +
+    "<div class='remarks-box'><div class='label'>Approver Remarks</div>" + remarks + "</div>" +
+    "</div></body></html>";
+}
+
+function _resultPage(outcome, entity, sheetRow, actionType, remarks, detail) {
+  const isApproved = outcome === "approved";
+  const color      = isApproved ? "#16a34a" : "#dc3545";
+  const icon       = isApproved ? "✅" : "❌";
+  const title      = (isApproved ? "Approved" : "Rejected") + " — " + actionType;
+
+  return "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" +
+    "body{font-family:Segoe UI,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f1f5f9;margin:0}" +
+    ".box{background:white;border-radius:12px;padding:32px;max-width:520px;width:100%;box-shadow:0 4px 24px rgba(0,0,0,.1)}" +
+    "h2{color:" + color + ";margin-bottom:8px}" +
+    ".badge{display:inline-block;background:" + color + ";color:white;padding:5px 16px;border-radius:20px;font-size:13px;font-weight:700;margin-bottom:18px}" +
+    "p{color:#374151;font-size:14px;line-height:1.8;margin-bottom:8px}" +
+    ".remarks-box{background:#f8fafc;border-left:4px solid " + color + ";border-radius:0 8px 8px 0;padding:12px 16px;margin-top:16px;font-size:14px;color:#111827;line-height:1.6}" +
+    ".label{font-size:11px;color:#9ca3af;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px;font-weight:600}" +
+    "</style></head><body><div class='box'>" +
+    "<div class='badge'>" + icon + " " + title + "</div>" +
+    "<h2>" + icon + " " + (isApproved ? "Request Approved" : "Request Rejected") + "</h2>" +
+    "<p><b>" + entity + "</b> — Row <b>" + sheetRow + "</b> (" + actionType + ")</p>" +
+    "<p style='color:#6b7280'>" + detail + "</p>" +
+    "<div class='remarks-box'><div class='label'>Your Remarks</div>" + remarks + "</div>" +
+    "</div></body></html>";
+}
+
+// _resultHtml — inline HTML fragment returned to google.script.run success handler
+// (shown inside the .result div on the same remarks page, no full-page reload)
+function _resultHtml(outcome, entity, sheetRow, actionType, remarks, detail) {
+  const isApproved = outcome === "approved";
+  const color = isApproved ? "#16a34a" : "#dc3545";
+  const icon  = isApproved ? "✅" : "❌";
+  return "<div style='text-align:center;padding:8px 0'>" +
+    "<div style='display:inline-block;background:" + color + ";color:#fff;padding:6px 18px;border-radius:20px;font-size:13px;font-weight:700;margin-bottom:14px'>" +
+      icon + " " + (isApproved ? "APPROVED" : "REJECTED") +
+    "</div>" +
+    "<h2 style='color:" + color + ";margin-bottom:8px;font-size:18px'>" +
+      icon + " Request " + (isApproved ? "Approved" : "Rejected") +
+    "</h2>" +
+    "<p style='color:#374151;font-size:14px;line-height:1.7;margin-bottom:6px'>" +
+      "<b>" + entity + "</b> — Row <b>" + sheetRow + "</b> (" + actionType + ")" +
+    "</p>" +
+    "<p style='color:#6b7280;font-size:13px;margin-bottom:12px'>" + detail + "</p>" +
+    "<div style='background:#f8fafc;border-left:4px solid " + color + ";border-radius:0 8px 8px 0;padding:12px 16px;text-align:left'>" +
+      "<div style='font-size:11px;color:#9ca3af;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px'>Your Remarks</div>" +
+      "<div style='font-size:14px;color:#111827;line-height:1.6'>" + remarks + "</div>" +
+    "</div></div>";
+}
+
+
+// ============================================================
+//  SEND ALL DAY ORDER BOOKS
+// ============================================================
+function sendAllDayOrderBooks() {
+  const ss         = SpreadsheetApp.getActiveSpreadsheet();
+  const dbSheet    = ss.getSheetByName("ORDER_BOOK_DB");
+  const emailSheet = ss.getSheetByName("EMAIL_MASTER");
+  if (!dbSheet || !emailSheet) { console.error("Missing sheets."); return; }
+
+  const dbData    = dbSheet.getDataRange().getValues();
+  const emailData = emailSheet.getDataRange().getValues();
+  const today     = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "dd/MM/yyyy");
+
+  for (let e = 1; e < emailData.length; e++) {
+    const entity  = emailData[e][0];
+    const toEmail = emailData[e][1];
+    const ccEmail = emailData[e][2] || "";
+    if (!entity || !toEmail) continue;
+    if (alreadySentToday(entity)) continue;
+
+    let html = "<h2>" + entity + " - Day Order Book</h2><p><b>Date :</b> " + today + "</p>" +
+      "<table border='1' cellpadding='5' cellspacing='0'><tr><th>Date</th><th>Customer</th>" +
+      "<th>Item</th><th>Rate</th><th>Qty</th><th>Entered By</th></tr>";
+    let totalQty = 0, count = 0;
+
+    for (let i = 1; i < dbData.length; i++) {
+      if (dbData[i][1] !== entity || dbData[i][10] !== 'ACTIVE' || !dbData[i][8]) continue;
+      const entryTimestamp = Utilities.formatDate(
+        new Date(dbData[i][8]), Session.getScriptTimeZone(), "dd/MM/yyyy"
+      );
+      if (entryTimestamp !== today) continue;
+      const rowDate = Utilities.formatDate(
+        new Date(dbData[i][3]), Session.getScriptTimeZone(), "dd/MM/yyyy"
+      );
+      html += "<tr><td>" + rowDate + "</td><td>" + dbData[i][4] + "</td><td>" + dbData[i][5] +
+        "</td><td>" + dbData[i][6] + "</td><td>" + dbData[i][7] +
+        "</td><td>" + (dbData[i][9] || "-") + "</td></tr>";
+      totalQty += Number(dbData[i][7]) || 0;
+      count++;
+    }
+
+    if (count === 0) continue;
+    html += "</table><br><br><b>Total Qty :</b> " + totalQty + " MT";
+
+    const xlsxBlob    = getSheetAsXlsxBlob(entity, today);
+    const mailOptions = {
+      to: toEmail, cc: ccEmail,
+      subject: entity + " - Day Order Book - " + today,
+      htmlBody: html
+    };
+    if (xlsxBlob) mailOptions.attachments = [xlsxBlob];
+
+    try {
+      MailApp.sendEmail(mailOptions);
+      logMailSent(entity);
+      console.log("Day order book sent for: " + entity);
+    } catch (err) {
+      console.error("Mail failed for " + entity + ": " + err);
+      logMailFailed(entity, err.toString());
+    }
+  }
+}
+
+
+// ============================================================
+//  HELPERS
+// ============================================================
+
+function getApproverEmail(ss, entity) {
+  const emailSheet = ss.getSheetByName("EMAIL_MASTER");
+  if (!emailSheet) return null;
+  const data = emailSheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][0] === entity) return data[i][3] || null;
+  }
+  return null;
+}
+
+function columnToLetter(col) {
+  let letter = "";
+  while (col > 0) {
+    const mod = (col - 1) % 26;
+    letter = String.fromCharCode(65 + mod) + letter;
+    col = Math.floor((col - 1) / 26);
+  }
+  return letter;
+}
+
+function getWebAppUrl() {
+  return "https://script.google.com/a/macros/ofbusiness.in/s/AKfycbyCgFy5GvJ-cjO_MYKsfIa0Gov5Bx9SOaLxQuar3Xyq_W2PSlq88RjcfSxG7TFngYa8/exec";
+}
+
+function getSheetAsXlsxBlob(entity, today) {
+  const ss    = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(entity);
+  if (!sheet) return null;
+  const url   = "https://docs.google.com/spreadsheets/d/" + ss.getId() +
+                "/export?format=xlsx&gid=" + sheet.getSheetId();
+  try {
+    const response = UrlFetchApp.fetch(url, {
+      headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() },
+      muteHttpExceptions: true
+    });
+    if (response.getResponseCode() !== 200) return null;
+    return response.getBlob().setName(
+      entity + "_Complete_Order_Book_" + today.replace(/\//g, "-") + ".xlsx"
+    );
+  } catch (err) {
+    console.error("XLSX fetch error: " + err);
+    return null;
+  }
+}
+
+
+// ============================================================
+//  SETUP FUNCTIONS (Run once manually)
+// ============================================================
+
+function createApprovalQueueSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (ss.getSheetByName(APPROVAL_QUEUE_SHEET)) {
+    console.log("APPROVAL_QUEUE already exists.");
+    return;
+  }
+  const sheet   = ss.insertSheet(APPROVAL_QUEUE_SHEET);
+  const headers = [
+    "Request ID", "Entity", "Row", "Col",
+    "Old Value", "New Value", "Full Row (JSON)",
+    "Order ID", "Edited By", "Last Edit Timestamp",
+    "Status", "Group ID", "Actioned At", "Action Type",
+    "Approver Remarks"   // ← Column O (new)
+  ];
+  sheet.getRange(1, 1, 1, headers.length)
+    .setValues([headers])
+    .setFontWeight("bold")
+    .setBackground("#0F1F3D")
+    .setFontColor("#ffffff");
+  sheet.setFrozenRows(1);
+  console.log("✅ APPROVAL_QUEUE sheet created with Remarks column.");
+}
+
+// ── If the queue sheet already exists, run this once to add the Remarks header ──
+function addRemarksColumnToExistingQueue() {
+  const ss    = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(APPROVAL_QUEUE_SHEET);
+  if (!sheet) { console.log("APPROVAL_QUEUE not found."); return; }
+  sheet.getRange(1, 15)
+    .setValue("Approver Remarks")
+    .setFontWeight("bold")
+    .setBackground("#0F1F3D")
+    .setFontColor("#ffffff");
+  console.log("✅ Approver Remarks column added to existing APPROVAL_QUEUE sheet.");
+}
+
+function createBatchApprovalTrigger() {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === "sendPendingApprovalEmails") {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger("sendPendingApprovalEmails")
+    .timeBased()
+    .everyMinutes(5)
+    .create();
+  console.log("✅ 5-minute batch approval trigger created.");
+}
+
+function createOnEditTrigger() {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === "onEdit" ||
+        triggers[i].getHandlerFunction() === "handleEdit") {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger("handleEdit")
+    .forSpreadsheet(SpreadsheetApp.getActiveSpreadsheet())
+    .onEdit()
+    .create();
+  console.log("✅ Installable onEdit trigger created for handleEdit.");
+}
+
+function createDailyTrigger() {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === "sendAllDayOrderBooks") {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger("sendAllDayOrderBooks")
+    .timeBased().everyDays(1).atHour(23).nearMinute(55).create();
+  console.log("✅ Daily mail trigger created.");
+}
+
+
+// ============================================================
+//  UTILITY — View / Clear today's mail log
+// ============================================================
+function viewMailLogToday() {
+  const props = PropertiesService.getScriptProperties();
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd");
+  const all   = props.getProperties();
+  const lines = [];
+  for (const key in all) {
+    if (key.startsWith("MAIL_SENT_" + today) || key.startsWith("MAIL_FAIL_" + today)) {
+      lines.push(key + " → " + all[key]);
+    }
+  }
+  console.log(lines.length > 0 ? lines.join("\n") : "No mail log entries for today.");
+}
+
+function clearMailLogToday() {
+  const props = PropertiesService.getScriptProperties();
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd");
+  const all   = props.getProperties();
+  let cleared = 0;
+  for (const key in all) {
+    if (key.startsWith("MAIL_SENT_" + today) || key.startsWith("MAIL_FAIL_" + today)) {
+      props.deleteProperty(key);
+      cleared++;
+    }
+  }
+  console.log("✅ Cleared " + cleared + " mail log entries for today (" + today + ").");
+}
+
+function migrateMailLogToProperties() {
+  const ss    = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("MAIL_LOG");
+  if (!sheet) { console.log("No MAIL_LOG sheet found — nothing to migrate."); return; }
+  const props = PropertiesService.getScriptProperties();
+  const data  = sheet.getDataRange().getValues();
+  let migrated = 0;
+  for (let i = 1; i < data.length; i++) {
+    if (!data[i][0] || !data[i][1]) continue;
+    const logDate = Utilities.formatDate(new Date(data[i][0]), Session.getScriptTimeZone(), "yyyyMMdd");
+    const entity  = data[i][1];
+    const status  = (data[i][2] || "").toString().toLowerCase();
+    if (status === "sent") {
+      props.setProperty("MAIL_SENT_" + logDate + "_" + entity, "true");
+      migrated++;
+    }
+  }
+  console.log("✅ Migrated " + migrated + " MAIL_LOG entries to ScriptProperties.");
+}
+
+
+// ============================================================
+//  TEST
+// ============================================================
+function testMail() {
+  MailApp.sendEmail({
+    to: "mayur.goyal@ofbusiness.in",
+    subject: "Test Mail",
+    body: "Mail system working successfully."
+  });
+}
+
+function addStatusHeader() {
+  const db = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("ORDER_BOOK_DB");
+  db.getRange(1, 11).setValue("Status")
+    .setFontWeight("bold").setBackground("#0F1F3D").setFontColor("#ffffff");
+  const lastRow = db.getLastRow();
+  if (lastRow > 1) {
+    db.getRange(2, 11, lastRow - 1, 1).setValues(Array(lastRow - 1).fill(['ACTIVE']));
+  }
+  console.log("Status column added and backfilled.");
+}
+function getMailSentTime(entity) {
+  const props = PropertiesService.getScriptProperties();
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd");
+  const val = props.getProperty("MAIL_SENT_" + today + "_" + entity);
+  if (!val || val === "true") return null;
+  return new Date(parseInt(val));
+}
